@@ -1,82 +1,30 @@
-import { parseArgs } from "util";
-import { getRecurseData } from "./utils/rc-api";
+import { getRecurseData, type RcProfile } from "./utils/rc-api";
+import {
+  buildCandidates,
+  dedupeRcProfiles,
+  dedupeZulipResults,
+  type CandidateTrimConfig,
+} from "./utils/candidates";
+import { parseCliConfig } from "./utils/cli-config";
 import {
   gatherZulipResults,
   printTopicResults,
   stripMarkdown,
 } from "./utils/zulip-search";
 import type { TopicResult } from "./utils/zulip-api";
+import { recommendPerson, type Recommendation } from "./utils/recommend-person";
+import { scoreCandidates } from "./utils/scoring";
 import { suggestKeywords } from "./utils/suggest-keywords";
-import {
-  recommendPerson,
-  type RcProfileSummary,
-  type Recommendation,
-  type ZulipMessageSummary,
-} from "./utils/recommend-person";
 
-// ---------------------------------------------------------------------------
-// Trim config (must be defined before top-level code calls resolveTrimConfig)
-// ---------------------------------------------------------------------------
+const config = parseCliConfig(process.argv.slice(2));
 
-interface TrimConfig {
-  rcBioMaxChars: number;
-  zulipMessageMaxChars: number;
-  zulipMessageMaxCount: number;
-}
-
-const TRIM_PRESETS: Record<string, TrimConfig> = {
-  small: { rcBioMaxChars: 300, zulipMessageMaxChars: 200, zulipMessageMaxCount: 50 },
-  medium: { rcBioMaxChars: 800, zulipMessageMaxChars: 400, zulipMessageMaxCount: 100 },
-  large: { rcBioMaxChars: 2000, zulipMessageMaxChars: 800, zulipMessageMaxCount: 200 },
-};
-
-function resolveTrimConfig(contextFlag: string | undefined): TrimConfig {
-  const key = contextFlag ?? "small";
-  const preset = TRIM_PRESETS[key];
-  if (!preset) {
-    console.error(`⚠ Unknown --context value "${key}". Use small, medium, or large.`);
-    process.exit(1);
-    throw new Error(); // unreachable; satisfies TypeScript narrowing
-  }
-  return preset;
-}
-
-// ---------------------------------------------------------------------------
-
-const { values, positionals } = parseArgs({
-  args: process.argv.slice(2),
-  options: {
-    recurse: { type: "boolean" },
-    zulip: { type: "boolean" },
-    "no-suggest": { type: "boolean" },
-    model: { type: "string" },
-    context: { type: "string" },
-  },
-  strict: true,
-  allowPositionals: true,
-});
-
-const query = positionals.join(" ").trim();
-
-if (!query) {
-  printUsage();
-  process.exit(1);
-}
-
-// Default: run both when neither flag is passed.
-const runRecurse = values.recurse || (!values.recurse && !values.zulip);
-const runZulip = values.zulip || (!values.recurse && !values.zulip);
-
-const trimConfig = resolveTrimConfig(values.context);
-
-const suggestionsEnabled = !values["no-suggest"];
-const pickedKeywords = suggestionsEnabled
-  ? await gatherKeywordSuggestions(query, values.model)
+const pickedKeywords = config.suggestionsEnabled
+  ? await gatherKeywordSuggestions(config.query, config.model)
   : [];
 
-const effectiveQueries = [query, ...pickedKeywords];
+const effectiveQueries = [config.query, ...pickedKeywords];
 
-const allRcProfiles: any[] = [];
+const allRcProfiles: RcProfile[] = [];
 const allZulipResults: TopicResult[] = [];
 
 for (const effectiveQuery of effectiveQueries) {
@@ -84,85 +32,52 @@ for (const effectiveQuery of effectiveQueries) {
     console.log(`\n─── Results for "${effectiveQuery}" ───`);
   }
 
-  if (runRecurse) {
-    const apiKey = process.env.RC_API_KEY;
-    if (!apiKey) {
-      console.error("RC_API_KEY is not set in .env");
-      process.exit(1);
-    }
-    const data = await getRecurseData(effectiveQuery, apiKey);
-    console.log(JSON.stringify(data, null, 2));
-    if (Array.isArray(data?.profiles)) {
-      allRcProfiles.push(...data.profiles);
-    }
+  if (config.runRecurse) {
+    const data = await getRecurseData(effectiveQuery, config.apiKey);
+    const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+    console.log(`Recurse Center profiles: ${profiles.length} match(es)`);
+    allRcProfiles.push(...profiles);
   }
 
-  if (runZulip) {
-    const zulipResults = await gatherZulipResults(effectiveQuery);
+  if (config.runZulip) {
+    const zulipResults = await gatherZulipResults(effectiveQuery, {
+      channels: config.channels,
+      lookbackDays: config.lookbackDays,
+    });
     printTopicResults(effectiveQuery, zulipResults);
     allZulipResults.push(...zulipResults);
   }
 }
 
-const trimmed = {
-  recurseProfiles: trimRcProfiles(allRcProfiles, trimConfig),
-  zulipMessages: trimZulipResults(allZulipResults, trimConfig),
-};
+const rcProfiles = dedupeRcProfiles(allRcProfiles);
+const zulipResults = dedupeZulipResults(allZulipResults);
+const candidates = buildCandidates({
+  rcProfiles,
+  zulipResults,
+  trimConfig: config.trimConfig,
+});
 
-if (trimmed.recurseProfiles.length === 0 && trimmed.zulipMessages.length === 0) {
+if (candidates.length === 0) {
   console.log("\nNo results to recommend from.");
-} else {
-  await runRecommendation(query, trimmed, values.model, allRcProfiles, allZulipResults);
+  process.exit(0);
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const scoredCandidates = await scoreCandidates({
+  query: config.query,
+  expandedQueries: pickedKeywords,
+  candidates,
+  embedModel: config.embedModel,
+});
 
-function printUsage(): void {
-  console.error("Usage:");
-  console.error(
-    "  bun index.ts [--recurse] [--zulip] [--no-suggest] [--model <name>] [--context small|medium|large] <search query>"
-  );
-  console.error("");
-  console.error("Search flags (accumulative; default is both):");
-  console.error("  --recurse       Search the Recurse Center directory");
-  console.error("  --zulip         Search Zulip topics (last 7 days)");
-  console.error("");
-  console.error("AI flags:");
-  console.error("  --no-suggest    Skip the AI keyword suggestion step (suggestions are on by default)");
-  console.error("  --model <name>  Override the Ollama model (defaults to OLLAMA_MODEL env var or 'llama3.2')");
-  console.error("  --context <sz>  Trim preset for the recommender: small (default), medium, or large");
-  console.error("");
-  console.error("Examples:");
-  console.error('  bun index.ts "machine learning"');
-  console.error('  bun index.ts --recurse "jane doe"');
-  console.error('  bun index.ts --no-suggest --context medium "rust"');
-}
+const topCandidates = scoredCandidates.slice(0, config.topCandidates);
 
-function parseSelection(input: string, suggestions: string[]): string[] {
-  const trimmedInput = input.trim();
-  if (trimmedInput === "") return [];
-  if (trimmedInput.toLowerCase() === "all") return [...suggestions];
-
-  const parts = trimmedInput.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
-  const looksNumeric = parts.every((p) => /^\d+$/.test(p));
-  if (!looksNumeric) {
-    console.error(`⚠ Couldn't parse "${trimmedInput}". Skipping suggestions.`);
-    return [];
-  }
-
-  const picked: string[] = [];
-  for (const part of parts) {
-    const idx = Number(part) - 1;
-    if (idx < 0 || idx >= suggestions.length) {
-      console.error(`⚠ Ignoring out-of-range index: ${part}`);
-      continue;
-    }
-    picked.push(suggestions[idx]!);
-  }
-  return [...new Set(picked)];
-}
+await runRecommendation(
+  config.query,
+  topCandidates,
+  config.model,
+  rcProfiles,
+  zulipResults
+);
 
 async function gatherKeywordSuggestions(
   query: string,
@@ -190,61 +105,42 @@ async function gatherKeywordSuggestions(
   return parseSelection(answer, suggestions);
 }
 
-// ---------------------------------------------------------------------------
-// Trim config + trimmers
-// ---------------------------------------------------------------------------
+function parseSelection(input: string, suggestions: string[]): string[] {
+  const trimmedInput = input.trim();
+  if (trimmedInput === "") return [];
+  if (trimmedInput.toLowerCase() === "all") return [...suggestions];
 
-function trimRcProfiles(profiles: any[], cfg: TrimConfig): RcProfileSummary[] {
-  return profiles.map((p) => {
-    const rawBio = [p.bio_rendered, p.before_rc_rendered, p.during_rc_rendered]
-      .filter((s) => typeof s === "string" && s.length > 0)
-      .join(" ");
-    const bio = stripMarkdown(rawBio).slice(0, cfg.rcBioMaxChars);
-    return { id: p.id, name: p.name, slug: p.slug, bio };
-  });
-}
-
-function trimZulipResults(results: TopicResult[], cfg: TrimConfig): ZulipMessageSummary[] {
-  // Sort topics by most recently active first so we keep the freshest context.
-  const sortedTopics = [...results].sort(
-    (a, b) => b.lastActivity.getTime() - a.lastActivity.getTime()
-  );
-
-  const flat: ZulipMessageSummary[] = [];
-  for (const r of sortedTopics) {
-    for (const m of r.messages) {
-      flat.push({
-        sender: m.sender_full_name,
-        channel: r.channel,
-        topic: r.topic,
-        content: stripMarkdown(m.content).slice(0, cfg.zulipMessageMaxChars),
-      });
-      if (flat.length >= cfg.zulipMessageMaxCount) return flat;
-    }
+  const parts = trimmedInput.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  const looksNumeric = parts.every((p) => /^\d+$/.test(p));
+  if (!looksNumeric) {
+    console.error(`⚠ Couldn't parse "${trimmedInput}". Skipping suggestions.`);
+    return [];
   }
-  return flat;
-}
 
-// ---------------------------------------------------------------------------
-// Recommendation runner + URL builders
-// ---------------------------------------------------------------------------
+  const picked: string[] = [];
+  for (const part of parts) {
+    const idx = Number(part) - 1;
+    if (idx < 0 || idx >= suggestions.length) {
+      console.error(`⚠ Ignoring out-of-range index: ${part}`);
+      continue;
+    }
+    picked.push(suggestions[idx]!);
+  }
+  return [...new Set(picked)];
+}
 
 async function runRecommendation(
   query: string,
-  trimmed: {
-    recurseProfiles: RcProfileSummary[];
-    zulipMessages: ZulipMessageSummary[];
-  },
+  topCandidates: Awaited<ReturnType<typeof scoreCandidates>>,
   model: string | undefined,
-  knownRcProfiles: any[],
+  knownRcProfiles: RcProfile[],
   knownZulipResults: TopicResult[]
 ): Promise<void> {
   let recommendations: Recommendation[];
   try {
     recommendations = await recommendPerson({
       query,
-      recurseProfiles: trimmed.recurseProfiles,
-      zulipMessages: trimmed.zulipMessages,
+      candidates: topCandidates,
       model,
     });
   } catch (err) {
@@ -260,7 +156,9 @@ async function runRecommendation(
 
   console.log(`\n─── Top recommendations for "${query}" ───\n`);
   recommendations.forEach((rec, i) => {
-    console.log(`${i + 1}. ${rec.name} — ${rec.reason}`);
+    const scoreLabel =
+      typeof rec.score === "number" ? ` [score ${(rec.score * 100).toFixed(0)}]` : "";
+    console.log(`${i + 1}. ${rec.name}${scoreLabel} — ${rec.reason}`);
     const profileUrl = buildRecurseProfileUrl(rec.recurseProfileSlug, knownRcProfiles);
     if (profileUrl) console.log(`   Profile: ${profileUrl}`);
     for (const t of rec.zulipTopics ?? []) {
@@ -273,10 +171,10 @@ async function runRecommendation(
 
 function buildRecurseProfileUrl(
   slug: string | null | undefined,
-  knownProfiles: any[]
+  knownProfiles: RcProfile[]
 ): string | null {
   if (!slug) return null;
-  const found = knownProfiles.some((p) => p?.slug === slug);
+  const found = knownProfiles.some((p) => p.slug === slug);
   if (!found) return null;
   return `https://www.recurse.com/directory/${slug}`;
 }
@@ -292,3 +190,12 @@ function buildZulipTopicUrl(
   const encTopic = encodeURIComponent(topic);
   return `https://recurse.zulipchat.com/#narrow/channel/${encChannel}/topic/${encTopic}`;
 }
+
+export function trimBioFields(profile: RcProfile, maxChars: number): string {
+  const rawBio = [profile.bio_rendered, profile.before_rc_rendered, profile.during_rc_rendered]
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .join(" ");
+  return stripMarkdown(rawBio).slice(0, maxChars);
+}
+
+export type { CandidateTrimConfig };

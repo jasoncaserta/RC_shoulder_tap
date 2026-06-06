@@ -1,13 +1,21 @@
-import { searchTopics, type TopicResult } from "./zulip-api";
+import {
+  searchTopics,
+  type SearchTopicsOptions,
+  type TopicResult,
+} from "./zulip-api";
 
 /**
  * Fetches Zulip topic results for a query. Returns [] on error (after printing
  * the error to stderr), so callers can keep running other searches.
  */
-export async function gatherZulipResults(query: string): Promise<TopicResult[]> {
-  console.log(`Searching for "${query}" in Zulip (last 7 days)...`);
+export async function gatherZulipResults(
+  query: string,
+  options: SearchTopicsOptions = {}
+): Promise<TopicResult[]> {
+  const lookbackDays = options.lookbackDays ?? 30;
+  console.log(`Searching for "${query}" in Zulip (last ${lookbackDays} days)...`);
   try {
-    return await searchTopics(query);
+    return await searchTopics(query, options);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("Error:", message);
@@ -19,8 +27,11 @@ export async function gatherZulipResults(query: string): Promise<TopicResult[]> 
  * Thin wrapper that gathers and prints in one call. Preserved for any caller
  * that wants the old fetch+print behavior.
  */
-export async function runZulipSearch(query: string): Promise<void> {
-  const results = await gatherZulipResults(query);
+export async function runZulipSearch(
+  query: string,
+  options: SearchTopicsOptions = {}
+): Promise<void> {
+  const results = await gatherZulipResults(query, options);
   printTopicResults(query, results);
 }
 

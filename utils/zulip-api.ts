@@ -1,5 +1,6 @@
 const REALM_URL = "https://recurse.zulipchat.com";
-const ONE_WEEK_SECS = 7 * 24 * 60 * 60;
+const DEFAULT_LOOKBACK_DAYS = 30;
+const DEFAULT_CHANNELS = ["👋 welcome!", "🧑‍💻 current batches", "Checkins"];
 
 export interface ZulipMessage {
   id: number;
@@ -13,6 +14,11 @@ export interface TopicResult {
   topic: string;
   lastActivity: Date;
   messages: ZulipMessage[];
+}
+
+export interface SearchTopicsOptions {
+  channels?: string[];
+  lookbackDays?: number;
 }
 
 interface RawMessage {
@@ -79,7 +85,9 @@ async function fetchRecentMessages(channel: string, query: string, cutoff: numbe
 
     if (found_oldest || hitOldMessage) break;
 
-    anchor = String(messages[0].id - 1);
+    const oldestMessage = messages[0];
+    if (!oldestMessage) break;
+    anchor = String(oldestMessage.id - 1);
   }
 
   return collected;
@@ -102,9 +110,13 @@ async function resolveChannelNames(targets: string[]): Promise<string[]> {
   return resolved;
 }
 
-export async function searchTopics(query: string): Promise<TopicResult[]> {
-  const cutoff = Math.floor(Date.now() / 1000) - ONE_WEEK_SECS;
-  const channels = await resolveChannelNames(["👋 welcome!", "🧑‍💻 current batches", "Checkins"]);
+export async function searchTopics(
+  query: string,
+  options: SearchTopicsOptions = {}
+): Promise<TopicResult[]> {
+  const lookbackDays = options.lookbackDays ?? DEFAULT_LOOKBACK_DAYS;
+  const cutoff = Math.floor(Date.now() / 1000) - lookbackDays * 24 * 60 * 60;
+  const channels = await resolveChannelNames(options.channels ?? DEFAULT_CHANNELS);
 
   const channelMessages = await Promise.all(
     channels.map(async (channel) => ({
@@ -126,7 +138,9 @@ export async function searchTopics(query: string): Promise<TopicResult[]> {
 
     for (const [topic, msgs] of topicMap) {
       const sorted = msgs.sort((a, b) => a.timestamp - b.timestamp);
-      const lastActivity = new Date(sorted[sorted.length - 1].timestamp * 1000);
+      const latestMessage = sorted[sorted.length - 1];
+      if (!latestMessage) continue;
+      const lastActivity = new Date(latestMessage.timestamp * 1000);
       results.push({ channel, topic, lastActivity, messages: sorted });
     }
   }

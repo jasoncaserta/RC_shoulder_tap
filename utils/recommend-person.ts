@@ -1,22 +1,10 @@
 import { chatStructured } from "./ollama";
-
-export interface RcProfileSummary {
-  id: number;
-  name: string;
-  slug: string;
-  bio: string;
-}
-
-export interface ZulipMessageSummary {
-  sender: string;
-  channel: string;
-  topic: string;
-  content: string;
-}
+import type { ScoredCandidate } from "./scoring";
 
 export interface Recommendation {
   name: string;
   reason: string;
+  score?: number;
   recurseProfileSlug?: string | null;
   zulipTopics?: Array<{ channel: string; topic: string }>;
 }
@@ -31,6 +19,7 @@ const RECOMMENDATION_SCHEMA = {
         properties: {
           name: { type: "string" },
           reason: { type: "string" },
+          score: { type: "number" },
           recurseProfileSlug: { type: ["string", "null"] },
           zulipTopics: {
             type: "array",
@@ -53,11 +42,12 @@ const RECOMMENDATION_SCHEMA = {
 
 export async function recommendPerson(args: {
   query: string;
-  recurseProfiles: RcProfileSummary[];
-  zulipMessages: ZulipMessageSummary[];
+  candidates: ScoredCandidate[];
   model?: string;
 }): Promise<Recommendation[]> {
-  const prompt = buildPrompt(args.query, args.recurseProfiles, args.zulipMessages);
+  if (args.candidates.length === 0) return [];
+
+  const prompt = buildPrompt(args.query, args.candidates);
 
   const response = await chatStructured<{ recommendations: Recommendation[] }>({
     prompt,
@@ -65,54 +55,101 @@ export async function recommendPerson(args: {
     model: args.model,
   });
 
-  return response.recommendations ?? [];
+  return validateRecommendations(response.recommendations ?? [], args.candidates).slice(0, 3);
 }
 
-function buildPrompt(
-  query: string,
-  profiles: RcProfileSummary[],
-  messages: ZulipMessageSummary[]
-): string {
-  const profileBlock =
-    profiles.length === 0
-      ? "(no Recurse Center profiles provided)"
-      : profiles
-          .map(
-            (p) =>
-              `- name: ${p.name}\n  slug: ${p.slug}\n  bio: ${p.bio || "(no bio)"}`
-          )
-          .join("\n");
+function buildPrompt(query: string, candidates: ScoredCandidate[]): string {
+  const candidateBlock = candidates
+    .map(({ candidate, scores }) => {
+      const topicLines =
+        candidate.zulipTopics.length === 0
+          ? "    (none)"
+          : candidate.zulipTopics
+              .map((topic) => `    - ${topic.channel} / ${topic.topic}`)
+              .join("\n");
+      const messageLines =
+        candidate.zulipMessages.length === 0
+          ? "    (none)"
+          : candidate.zulipMessages
+              .slice(0, 3)
+              .map((message) => `    - ${message.topic}: ${message.content}`)
+              .join("\n");
 
-  const messageBlock =
-    messages.length === 0
-      ? "(no Zulip messages provided)"
-      : messages
-          .map(
-            (m) =>
-              `- sender: ${m.sender}\n  channel: ${m.channel}\n  topic: ${m.topic}\n  content: ${m.content}`
-          )
-          .join("\n");
+      return [
+        `- name: ${candidate.name}`,
+        `  preScore: ${scores.finalScore.toFixed(3)}`,
+        `  recurseProfileSlug: ${candidate.recurseProfileSlug ?? "null"}`,
+        `  rcBio: ${candidate.rcProfile?.bio || "(none)"}`,
+        `  zulipTopics:`,
+        topicLines,
+        `  zulipMessages:`,
+        messageLines,
+      ].join("\n");
+    })
+    .join("\n");
 
   return [
     `You are helping a Recurse Center participant find the best people to reach out to about a topic they care about.`,
-    ``,
     `The user's query was: "${query}"`,
     ``,
-    `Here are the Recurse Center profiles that matched the search:`,
-    profileBlock,
+    `Each candidate below already has a deterministic preScore based on lexical overlap, semantic similarity, recency, and source coverage.`,
+    `Prefer candidates with support from both RC profile data and recent Zulip activity when the evidence is strong.`,
+    `Explain shared-interest fit, not just keyword overlap.`,
     ``,
-    `Here are recent Zulip messages that matched the search:`,
-    messageBlock,
+    `Candidates:`,
+    candidateBlock,
     ``,
-    `Pick the TOP 3 people most worth reaching out to about "${query}". Use their bios and Zulip activity as signal.`,
-    ``,
+    `Return the TOP 3 people most worth reaching out to.`,
     `For each person, return:`,
-    `- name: the person's display name`,
-    `- reason: ONE short line (max ~25 words) explaining why they're a good match`,
-    `- recurseProfileSlug: the exact "slug" value you saw in the input profiles above, or null if none applies`,
-    `- zulipTopics: any (channel, topic) pairs from the input messages above that informed your choice (may be empty)`,
+    `- name: exact candidate name from the input`,
+    `- reason: one short line (max ~25 words)`,
+    `- score: a number from 0 to 1 reflecting confidence`,
+    `- recurseProfileSlug: the exact slug from the input, or null`,
+    `- zulipTopics: only (channel, topic) pairs that appeared in that candidate's input data`,
     ``,
-    `Do NOT invent slugs, channels, or topics. Only reference values that appear verbatim in the input above.`,
+    `Do NOT invent names, slugs, channels, or topics.`,
     `Return ONLY a JSON object matching the provided schema.`,
   ].join("\n");
+}
+
+function validateRecommendations(
+  recommendations: Recommendation[],
+  candidates: ScoredCandidate[]
+): Recommendation[] {
+  const candidateByName = new Map(
+    candidates.map((candidate) => [candidate.candidate.name.toLowerCase(), candidate])
+  );
+
+  const validated: Recommendation[] = [];
+  for (const recommendation of recommendations) {
+    const source = candidateByName.get(recommendation.name.toLowerCase());
+    if (!source) continue;
+
+    const allowedTopics = new Set(
+      source.candidate.zulipTopics.map((topic) => `${topic.channel}::${topic.topic}`)
+    );
+    const filteredTopics =
+      recommendation.zulipTopics?.filter((topic) =>
+        allowedTopics.has(`${topic.channel}::${topic.topic}`)
+      ) ?? [];
+
+    const validSlug =
+      recommendation.recurseProfileSlug &&
+      recommendation.recurseProfileSlug === source.candidate.recurseProfileSlug
+        ? recommendation.recurseProfileSlug
+        : source.candidate.recurseProfileSlug;
+
+    validated.push({
+      name: source.candidate.name,
+      reason: recommendation.reason,
+      score:
+        typeof recommendation.score === "number"
+          ? Math.max(0, Math.min(1, recommendation.score))
+          : source.scores.finalScore,
+      recurseProfileSlug: validSlug,
+      zulipTopics: filteredTopics,
+    });
+  }
+
+  return validated;
 }
