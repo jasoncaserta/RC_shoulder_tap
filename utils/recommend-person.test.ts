@@ -61,3 +61,56 @@ test("recommendPerson filters invented names and preserves valid evidence only",
   expect(recommendations[0]?.name).toBe("Jane Doe");
   expect(recommendations[0]?.zulipTopics).toEqual([{ channel: "Checkins", topic: "rust" }]);
 });
+
+test("recommendPerson accepts a shortened unique Zulip display name", async () => {
+  mock.module("./ollama", () => ({
+    chatStructured: async () => ({
+      recommendations: [
+        {
+          name: "TP Wong",
+          reason: "Worked on strudel recently",
+          score: 0.88,
+          recurseProfileSlug: null,
+          zulipTopics: [],
+        },
+      ],
+    }),
+  }));
+
+  const { recommendPerson: recommendWithSuffix } = await import("./recommend-person");
+  const recommendations = await recommendWithSuffix({
+    query: "strudel",
+    candidates: [
+      {
+        candidate: {
+          name: "TP Wong (he) (SP2'26)",
+          normalizedName: "tp wong (he) (sp2'26)",
+          recurseProfileSlug: null,
+          rcProfile: undefined,
+          zulipMessages: [
+            {
+              sender: "TP Wong (he) (SP2'26)",
+              channel: "checkins",
+              topic: "TP Wong",
+              content: "working on strudel",
+              timestamp: 1_780_660_800,
+            },
+          ],
+          zulipTopics: [{ channel: "checkins", topic: "TP Wong" }],
+          evidenceText: "working on strudel",
+        },
+        scores: {
+          semanticScore: 0,
+          rcMatchScore: 0,
+          zulipMatchScore: 1,
+          activityScore: 1,
+          sourceCoverageScore: 0.5,
+          finalScore: 0.65,
+        },
+      },
+    ],
+  });
+
+  expect(recommendations).toHaveLength(1);
+  expect(recommendations[0]?.name).toBe("TP Wong (he) (SP2'26)");
+});

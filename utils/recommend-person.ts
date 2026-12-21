@@ -116,13 +116,25 @@ function validateRecommendations(
   recommendations: Recommendation[],
   candidates: ScoredCandidate[]
 ): Recommendation[] {
-  const candidateByName = new Map(
+  const candidateByExactName = new Map(
     candidates.map((candidate) => [candidate.candidate.name.toLowerCase(), candidate])
   );
+  const candidatesByLooseName = new Map<string, ScoredCandidate[]>();
+
+  for (const candidate of candidates) {
+    const looseName = normalizeLooseName(candidate.candidate.name);
+    const bucket = candidatesByLooseName.get(looseName) ?? [];
+    bucket.push(candidate);
+    candidatesByLooseName.set(looseName, bucket);
+  }
 
   const validated: Recommendation[] = [];
   for (const recommendation of recommendations) {
-    const source = candidateByName.get(recommendation.name.toLowerCase());
+    const source = resolveCandidateByRecommendationName(
+      recommendation.name,
+      candidateByExactName,
+      candidatesByLooseName
+    );
     if (!source) continue;
 
     const allowedTopics = new Set(
@@ -152,4 +164,29 @@ function validateRecommendations(
   }
 
   return validated;
+}
+
+function resolveCandidateByRecommendationName(
+  rawName: string,
+  candidateByExactName: Map<string, ScoredCandidate>,
+  candidatesByLooseName: Map<string, ScoredCandidate[]>
+): ScoredCandidate | undefined {
+  const exact = candidateByExactName.get(rawName.toLowerCase());
+  if (exact) return exact;
+
+  const looseMatches = candidatesByLooseName.get(normalizeLooseName(rawName)) ?? [];
+  if (looseMatches.length === 1) {
+    return looseMatches[0];
+  }
+
+  return undefined;
+}
+
+function normalizeLooseName(name: string): string {
+  return name
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[@,]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
